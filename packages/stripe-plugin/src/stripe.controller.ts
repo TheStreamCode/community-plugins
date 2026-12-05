@@ -15,6 +15,7 @@ import {
     RequestContextService,
     TransactionalConnection,
 } from '@vendure/core';
+import { TRANSACTION_MANAGER_KEY } from '@vendure/core/dist/common/constants';
 import { OrderStateTransitionError } from '@vendure/core/dist/common/error/generated-graphql-shop-errors';
 import type { Response } from 'express';
 import Stripe from 'stripe';
@@ -156,10 +157,6 @@ export class StripeController {
                 }
                 orderForVoid = order;
 
-                // The secret was resolved without the order; run the unchanged
-                // eligibility gate now that the order is known.
-                await this.stripeService.getStripeClient(ctx, order);
-
                 if (event.type === 'payment_intent.payment_failed') {
                     const message = paymentIntent.last_payment_error?.message ?? 'unknown error';
                     Logger.warn(`Payment for order ${orderCode} failed: ${message}`, loggerCtx);
@@ -254,6 +251,13 @@ export class StripeController {
                     }
                 }
 
+                // The secret was resolved without the order; run the unchanged eligibility gate now
+                // that the order is known, and only for a delivery that has work to do. It must stay
+                // below the recorded-payment lookup: once an intent is matched to a payment there is
+                // nothing left to settle, and re-evaluating checkout eligibility for a settled order
+                // turned an acknowledged replay into a 5xx, which Stripe then retried forever.
+                await this.stripeService.getStripeClient(ctx, order);
+
                 if (order.state !== 'ArrangingPayment' && order.state !== 'ArrangingAdditionalPayment') {
                     // The stripe plugin based on https://github.com/vendurehq/vendure/pull/3624 can export the
                     // StripeService to support additional payment flows where state can be ArrangingAdditionalPayment.
@@ -279,6 +283,14 @@ export class StripeController {
                             languageCode,
                             request,
                         );
+                        // A context built from scratch carries no transaction manager, so the
+                        // retried transition would open a second connection while this transaction
+                        // holds the order row lock and waits for it: Postgres closes that cycle with
+                        // 55P03. Hand the caller's transaction to the re-scoped context instead,
+                        // the same way TransactionWrapper does for a nested transaction.
+                        (ctxWithDefaultChannel as any)[TRANSACTION_MANAGER_KEY] = (ctx as any)[
+                            TRANSACTION_MANAGER_KEY
+                        ];
 
                         transitionToStateResult = await this.orderService.transitionToState(
                             ctxWithDefaultChannel,

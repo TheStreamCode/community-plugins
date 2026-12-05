@@ -539,6 +539,91 @@ describe('Stripe payments', () => {
         expect(paymentsForIntent.length).toEqual(1);
     });
 
+    it('Should acknowledge a settled replay without re-evaluating payment eligibility', async () => {
+        // A replay of an event whose order has settled re-ran the checkout eligibility gate,
+        // which can legitimately reject an order that has moved on since. That turned an
+        // acknowledgement into a 5xx, and Stripe retried the event indefinitely.
+        const stripeService = server.app.get(StripeService);
+        const eligibilitySpy = vi
+            .spyOn(stripeService, 'getStripeClient')
+            .mockRejectedValue(new Error('Stripe payment method is not eligible for this order'));
+
+        try {
+            const result = await postSucceededWebhook(order, 'pi_0');
+            // Nothing is left to settle, so the gate must not run at all.
+            expect(eligibilitySpy).not.toHaveBeenCalled();
+            expect(result.status).toEqual(200);
+        } finally {
+            eligibilitySpy.mockRestore();
+        }
+
+        const { order: orderWithPayments } = await adminClient.query(getOrderPaymentsDocument, {
+            id: order.id,
+        });
+        const paymentsForIntent = orderWithPayments!.payments!.filter(
+            payment => payment.transactionId === 'pi_0',
+        );
+        expect(paymentsForIntent.length).toEqual(1);
+    });
+
+    it('Should retry the transition in the default channel inside the same transaction', async () => {
+        // The fallback used to build a brand-new request context, which carries no transaction
+        // manager. The retried transition then ran on a second connection while this transaction
+        // held the order row lock and waited for it, and Postgres closed that cycle with 55P03.
+        await shopClient.asUserWithCredentials(customers[0].emailAddress, 'test');
+        const { addItemToOrder: fallbackOrder } = await shopClient.query(addItemToOrderDocument, {
+            productVariantId: 'T_1',
+            quantity: 1,
+        });
+        orderGuard.assertSuccess(fallbackOrder);
+        await setShipping(shopClient);
+        const { activeOrder: fallbackOrderWithShipping } =
+            await shopClient.query(getActiveOrderDocument);
+        orderGuard.assertSuccess(fallbackOrderWithShipping!);
+
+        const orderService = server.app.get(OrderService);
+        const transitionTarget = orderService as unknown as {
+            transitionToState: (...args: unknown[]) => Promise<unknown>;
+        };
+        const originalTransition = transitionTarget.transitionToState.bind(orderService);
+        const capturedContexts: RequestContext[] = [];
+        const transitionSpy = vi
+            .spyOn(transitionTarget, 'transitionToState')
+            .mockImplementation(async (...args: unknown[]) => {
+                capturedContexts.push(args[0] as RequestContext);
+                if (capturedContexts.length === 1) {
+                    // Force the cross-channel lookup failure the fallback exists for
+                    // (vendurehq/vendure#3072).
+                    return new OrderStateTransitionError({
+                        fromState: 'AddingItems',
+                        toState: 'ArrangingPayment',
+                        transitionError: 'Simulated cross-channel lookup failure',
+                    });
+                }
+                return originalTransition(...args);
+            });
+
+        try {
+            const result = await postSucceededWebhook(
+                fallbackOrderWithShipping,
+                'pi_channel_fallback',
+            );
+            expect(result.status).toEqual(200);
+        } finally {
+            transitionSpy.mockRestore();
+        }
+
+        expect(capturedContexts.length).toBeGreaterThanOrEqual(2);
+        // Vendure keeps the transaction manager on the context under Symbol('TRANSACTION_MANAGER'),
+        // and that symbol is what makes a nested withTransaction reuse the same query runner
+        // instead of opening a second connection.
+        const transactionSymbol = Object.getOwnPropertySymbols(capturedContexts[0]).find(
+            symbol => symbol.description === 'TRANSACTION_MANAGER',
+        );
+        expect(transactionSymbol).toBeDefined();
+        expect(Object.getOwnPropertySymbols(capturedContexts[1])).toContain(transactionSymbol);
+    });
+
     it('Should settle only once when the same event is delivered concurrently', async () => {
         // Overlapping deliveries of the same event: the second request must behave like
         // a sequential replay (200, no second payment) even when the first settlement is
@@ -602,6 +687,7 @@ describe('Stripe payments', () => {
         const firstReached = deferred();
         const firstGate = deferred();
         const secondGate = deferred();
+        const secondQueued = deferred();
 
         const orderService = server.app.get(OrderService);
         const originalAddPayment = orderService.addPaymentToOrder.bind(orderService);
@@ -617,16 +703,34 @@ describe('Stripe payments', () => {
                 return originalAddPayment(...args);
             });
 
+        // Waiting for the second delivery to *enter* the mutex is the only overlap signal that
+        // does not depend on timing. A fixed sleep could elapse before the request even reached
+        // the handler, and then the test would pass without ever exercising serialization.
+        // The method is private in TypeScript and present at runtime.
+        const controller: { acquireOrderSettlementLock(orderCode: string): Promise<() => void> } =
+            server.app.get(StripeController);
+        const originalAcquire = controller.acquireOrderSettlementLock.bind(controller);
+        let acquisitions = 0;
+        const acquireSpy = vi
+            .spyOn(controller, 'acquireOrderSettlementLock')
+            .mockImplementation(async orderCode => {
+                acquisitions += 1;
+                if (acquisitions === 2) {
+                    secondQueued.resolve();
+                }
+                return originalAcquire(orderCode);
+            });
+
         try {
             const firstDelivery = postWebhook();
             // The first settlement is now in flight, past its idempotency check: hold
             // it there while the second delivery overlaps it.
             await firstReached.promise;
             const secondDelivery = postWebhook();
-            // Let the overlap happen: without serialization the second delivery runs its
-            // own check (seeing no payment yet) and reaches addPaymentToOrder too; with
-            // serialization it waits outside.
-            await new Promise(r => setTimeout(r, 250));
+            // Deterministic overlap: the second delivery is inside the mutex and queued behind
+            // the first. Serialization means it cannot have reached its own idempotency check
+            // yet; without it, it would run one concurrently.
+            await secondQueued.promise;
             firstGate.resolve();
             const firstResult = await firstDelivery;
             secondGate.resolve();
@@ -634,6 +738,10 @@ describe('Stripe payments', () => {
 
             expect(firstResult.status).toEqual(200);
             expect(secondResult.status).toEqual(200);
+            // The second delivery must never have reached the settlement work: with the mutex
+            // it finds the payment recorded by the first one and returns.
+            expect(acquisitions).toEqual(2);
+            expect(addPaymentSpy).toHaveBeenCalledTimes(1);
 
             const { order: orderWithPayments } = await adminClient.query(getOrderPaymentsDocument, {
                 id: concurrentOrder.id,
@@ -644,6 +752,7 @@ describe('Stripe payments', () => {
             expect(paymentsForIntent.length).toEqual(1);
             expect(orderWithPayments!.state).toEqual('PaymentSettled');
         } finally {
+            acquireSpy.mockRestore();
             addPaymentSpy.mockRestore();
         }
     });
