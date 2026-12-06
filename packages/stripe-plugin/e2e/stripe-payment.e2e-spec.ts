@@ -710,9 +710,12 @@ describe('Stripe payments', () => {
         // The method is private in TypeScript and present at runtime.
         //
         // Entering is not enough on its own: a mutex that grants immediately also lets the second
-        // delivery enter. The test therefore also asserts that the second acquisition is still
-        // *pending* while the first delivery is paused, and only then releases the first one. With
-        // a no-op lock the second acquisition resolves immediately and that assertion fails.
+        // delivery enter. The test therefore also records whether the second acquisition is still
+        // *pending* while the first delivery is paused. With a no-op lock it resolves immediately.
+        // The value is captured, not asserted here: raising before the gates are released would
+        // leave both requests in flight and the concurrent order unsettled, which spills into the
+        // retry tests below and times out teardown. Asserting after both deliveries finish keeps a
+        // failure local to this test.
         const controller: { acquireOrderSettlementLock(orderCode: string): Promise<() => void> } =
             server.app.get(StripeController);
         const originalAcquire = controller.acquireOrderSettlementLock.bind(controller);
@@ -744,7 +747,7 @@ describe('Stripe payments', () => {
             // delivery releases it.
             await secondEntered.promise;
             await new Promise(resolve => setImmediate(resolve));
-            expect(secondAcquired).toBe(false);
+            const secondWaitedForTheMutex = secondAcquired === false;
 
             firstGate.resolve();
             const firstResult = await firstDelivery;
@@ -753,6 +756,7 @@ describe('Stripe payments', () => {
             secondGate.resolve();
             const secondResult = await secondDelivery;
 
+            expect(secondWaitedForTheMutex).toBe(true);
             expect(firstResult.status).toEqual(200);
             expect(secondResult.status).toEqual(200);
             // The second delivery must never have reached the settlement work: with the mutex
