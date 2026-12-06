@@ -688,6 +688,7 @@ describe('Stripe payments', () => {
         const firstGate = deferred();
         const secondGate = deferred();
         const secondQueued = deferred();
+        const secondEntered = deferred();
 
         const orderService = server.app.get(OrderService);
         const originalAddPayment = orderService.addPaymentToOrder.bind(orderService);
@@ -707,18 +708,29 @@ describe('Stripe payments', () => {
         // does not depend on timing. A fixed sleep could elapse before the request even reached
         // the handler, and then the test would pass without ever exercising serialization.
         // The method is private in TypeScript and present at runtime.
+        //
+        // Entering is not enough on its own: a mutex that grants immediately also lets the second
+        // delivery enter. The test therefore also asserts that the second acquisition is still
+        // *pending* while the first delivery is paused, and only then releases the first one. With
+        // a no-op lock the second acquisition resolves immediately and that assertion fails.
         const controller: { acquireOrderSettlementLock(orderCode: string): Promise<() => void> } =
             server.app.get(StripeController);
         const originalAcquire = controller.acquireOrderSettlementLock.bind(controller);
         let acquisitions = 0;
+        let secondAcquired = false;
         const acquireSpy = vi
             .spyOn(controller, 'acquireOrderSettlementLock')
             .mockImplementation(async orderCode => {
-                acquisitions += 1;
-                if (acquisitions === 2) {
+                const attempt = ++acquisitions;
+                if (attempt === 2) {
+                    secondEntered.resolve();
+                }
+                const release = await originalAcquire(orderCode);
+                if (attempt === 2) {
+                    secondAcquired = true;
                     secondQueued.resolve();
                 }
-                return originalAcquire(orderCode);
+                return release;
             });
 
         try {
@@ -727,12 +739,17 @@ describe('Stripe payments', () => {
             // it there while the second delivery overlaps it.
             await firstReached.promise;
             const secondDelivery = postWebhook();
-            // Deterministic overlap: the second delivery is inside the mutex and queued behind
-            // the first. Serialization means it cannot have reached its own idempotency check
-            // yet; without it, it would run one concurrently.
-            await secondQueued.promise;
+            // The second delivery is inside the mutex method. Let the event loop turn: a lock
+            // that grants immediately would settle here, the real one cannot until the first
+            // delivery releases it.
+            await secondEntered.promise;
+            await new Promise(resolve => setImmediate(resolve));
+            expect(secondAcquired).toBe(false);
+
             firstGate.resolve();
             const firstResult = await firstDelivery;
+            // Once the first delivery settled, the mutex hands over to the second.
+            await secondQueued.promise;
             secondGate.resolve();
             const secondResult = await secondDelivery;
 
